@@ -18,8 +18,6 @@
 #   jobs:
 #     publish:
 #       uses: mikopbx/.github-workflows/.github/workflows/extension-publish-public.yml@master
-#       with:
-#         initial_version: "1.0"
 #       secrets:
 #         MIKOLAB_PUBLISHER_TOKEN: ${{ secrets.MIKOLAB_PUBLISHER_TOKEN }}
 #
@@ -31,9 +29,10 @@ on:
   workflow_call:
     inputs:
       initial_version:
-        required: true
+        required: false
         type: string
-        description: 'Initial version for the module (e.g., "1.0"); the first release becomes initial + 0.1'
+        default: ''
+        description: 'Starting version when the repository has no releases yet; empty = version from module.json (or 1.0)'
       custom_build_steps:
         required: false
         type: string
@@ -87,11 +86,24 @@ jobs:
             exit 1
           fi
 
+      - name: Starting version
+        id: initial
+        shell: bash
+        working-directory: module
+        env:
+          INITIAL_VERSION: ${{ inputs.initial_version }}
+        run: |
+          v="$INITIAL_VERSION"
+          if [ -z "$v" ]; then
+            v=$(jq -r '.version // empty' module.json | grep -oE '^[0-9]+\.[0-9]+' || true)
+          fi
+          echo "version=${v:-1.0}" >> "$GITHUB_OUTPUT"
+
       - name: Manage versions
         id: version
         uses: ./.github-workflows/.github/actions/versioning
         with:
-          initial_version: ${{ inputs.initial_version }}
+          initial_version: ${{ steps.initial.outputs.version }}
 
       - name: Setup PHP
         uses: shivammathur/setup-php@v2
