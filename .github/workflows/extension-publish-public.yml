@@ -1,10 +1,10 @@
 # File: .github-workflows/.github/workflows/extension-publish-public.yml
 #
 # Public variant of extension-publish.yml for any developer: the module repository stays under the developer's own
-# GitHub account, and the only secrets are the publisher's keys for the MikoPBX release server (vendor ID + API key from the vendor cabinet). Nothing is uploaded to
-# MIKO storage: on master the ZIP is attached to a GitHub release of the module repository, and that release asset URL is
-# registered on the release server (addNewRelease, LINK). Differences from extension-publish.yml:
-#   - no OWNCLOUD_* / WEBDAV_* / SHARE_* secrets, no files.miko.ru upload;
+# GitHub account, and the only secret is the publisher token issued by MIKO. On master the ZIP is uploaded straight to
+# the MikoPBX Publisher API (lic.mikopbx.com/releases/v1/publisher) — no MIKO storage credentials, no download links.
+# Differences from extension-publish.yml:
+#   - one secret MIKOLAB_PUBLISHER_TOKEN (Bearer); no OWNCLOUD_* / WEBDAV_* / SHARE_* / MIKO_LIC_REST_* secrets;
 #   - no Docker image build/push to ghcr.io/mikopbx (outside developers cannot push there): PHP via setup-php;
 #   - secrets are passed explicitly by the caller (`secrets: inherit` does not cross organisations).
 #
@@ -21,8 +21,7 @@
 #       with:
 #         initial_version: "1.0"
 #       secrets:
-#         MIKO_LIC_REST_VENDOR_ID: ${{ secrets.MIKO_LIC_REST_VENDOR_ID }}
-#         MIKO_LIC_REST_API_KEY:   ${{ secrets.MIKO_LIC_REST_API_KEY }}
+#         MIKOLAB_PUBLISHER_TOKEN: ${{ secrets.MIKOLAB_PUBLISHER_TOKEN }}
 #
 # module.json must contain: moduleUniqueID (= repository name), developer, support_email, min_pbx_version and
 # release_settings { publish_release, changelog_enabled, create_github_release }.
@@ -40,23 +39,20 @@ on:
         type: string
         default: ''
         description: 'Custom build steps to execute during build process (run in the module directory parent)'
-      lic_host:
+      publisher_api:
         required: false
         type: string
-        default: 'https://lic.miko.ru'
-        description: 'Release server base URL (not a secret)'
+        default: 'https://lic.mikopbx.com/releases/v1/publisher'
+        description: 'MikoPBX Publisher API base URL'
       release_now:
         required: false
         type: string
         default: 'false'
-        description: '"false" — prerelease, promote it in the vendor cabinet; "true" — visible to clients at once'
+        description: '"false" — upload as a draft (publish it in the MIKO cabinet); "true" — stable channel at once'
     secrets:
-      MIKO_LIC_REST_VENDOR_ID:
+      MIKOLAB_PUBLISHER_TOKEN:
         required: true
-        description: 'Publisher (vendor) ID on the MikoPBX release server'
-      MIKO_LIC_REST_API_KEY:
-        required: true
-        description: 'Publisher API key on the MikoPBX release server'
+        description: 'Publisher token (Bearer) issued by MIKO for the MikoPBX Publisher API'
 
 permissions:
   contents: write
@@ -145,11 +141,8 @@ jobs:
         if: steps.validate.outputs.changelog_enabled == 'true'
         uses: ./.github-workflows/.github/actions/changelog
 
-      # On master the GitHub release is the download location, so it is created whenever the module is published.
       - name: Manage GitHub releases
-        if: |
-          steps.validate.outputs.create_github_release == 'true' ||
-          (github.ref == 'refs/heads/master' && steps.validate.outputs.publish_release == 'true')
+        if: steps.validate.outputs.create_github_release == 'true'
         uses: ./.github-workflows/.github/actions/release
         with:
           version: ${{ steps.version.outputs.new_version }}
@@ -157,48 +150,57 @@ jobs:
           module_filename: ${{ steps.archive.outputs.filename }}
           changelog: ${{ steps.changelog.outputs.changelog }}
 
-      - name: Publish module (release asset link)
+      # Port of the upload mode of scripts/publish-release.sh (MIKO GitLab modules): multipart upload to the
+      # Publisher API, idempotent on rerun (409 version_exists with the same sha256 is reused).
+      - name: Publish module (MikoPBX Publisher API)
         if: github.ref == 'refs/heads/master' && steps.validate.outputs.publish_release == 'true'
         shell: bash
         working-directory: module
         env:
-          MIKO_LIC_REST_VENDOR_ID: ${{ secrets.MIKO_LIC_REST_VENDOR_ID }}
-          MIKO_LIC_REST_API_KEY: ${{ secrets.MIKO_LIC_REST_API_KEY }}
-          MIKO_LIC_HOSTNAME: ${{ inputs.lic_host }}
+          MIKOLAB_PUBLISHER_TOKEN: ${{ secrets.MIKOLAB_PUBLISHER_TOKEN }}
+          PUBLISHER_API: ${{ inputs.publisher_api }}
+          GUID: ${{ github.event.repository.name }}
           MODULE_FILE: ${{ steps.archive.outputs.filename }}
           VERSION: ${{ steps.version.outputs.new_version }}
-          VERSION_TAG: ${{ steps.version.outputs.new_version_tag }}
           CHANGELOG: ${{ steps.changelog.outputs.changelog }}
           RELEASE_NOW: ${{ inputs.release_now }}
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          for v in MIKO_LIC_REST_VENDOR_ID MIKO_LIC_REST_API_KEY; do
-            [ -n "${!v:-}" ] || { echo "::error::secret $v is not passed by the caller"; exit 1; }
-          done
+          set +x
+          [ -n "${MIKOLAB_PUBLISHER_TOKEN:-}" ] || { echo "::error::secret MIKOLAB_PUBLISHER_TOKEN is not passed by the caller"; exit 1; }
           [ -f "$MODULE_FILE" ] || { echo "::error::$MODULE_FILE not found"; exit 1; }
-          LINK="https://github.com/${GITHUB_REPOSITORY}/releases/download/${VERSION_TAG}/${MODULE_FILE}"
-          # the asset must be publicly downloadable before the release server and the PBXes get the link
-          code=$(curl -s -o /dev/null -w '%{http_code}' -L "$LINK")
-          [ "$code" = 200 ] || { echo "::error::release asset is not downloadable ($code): $LINK — is the repository public?"; exit 1; }
-          MD5=$(md5sum "$MODULE_FILE" | cut -d" " -f1)
-          SIZE=$(stat -c%s "$MODULE_FILE")
-          MINPBXVER=$(jq -r '.min_pbx_version // ""' module.json)
-          CHANGELOG_ENC=$(jq -rn --arg v "${CHANGELOG:-}" '$v|@uri')
-          jq -n --arg guid "${{ github.event.repository.name }}" --arg link "$LINK" --arg version "$VERSION" \
-                --arg md5 "$MD5" --arg size "$SIZE" --arg minver "$MINPBXVER" --arg changelog "$CHANGELOG_ENC" \
-                --arg name "$MODULE_FILE" --arg releasenow "$RELEASE_NOW" \
-            '{GUID:$guid, LINK:$link, VERSION:$version, MD5:$md5, SIZE:$size, MINPBXVER:$minver,
-              CHANGELOG:$changelog, RELEASENOW:$releasenow, ORIGINALPATH:$link, NAME:$name}' > release.json
-          jq 'del(.CHANGELOG)' release.json
-          REQUEST_TIME=$(date +%s)
-          API_HASH=$(echo -n "${REQUEST_TIME}${MIKO_LIC_REST_VENDOR_ID}${MIKO_LIC_REST_API_KEY}" | sha512sum | cut -d" " -f1)
-          RESPONSE=$(curl -sS -k -X POST "$MIKO_LIC_HOSTNAME/restapi/v1/addNewRelease" \
-            -H "API_ID: $MIKO_LIC_REST_VENDOR_ID" -H "API_TIME: $REQUEST_TIME" -H "API_HASH: $API_HASH" \
-            -H "Content-Type: application/json; charset=utf-8" -d @release.json)
-          if grep -q "{status:'ok'}" <<< "$RESPONSE"; then
-            echo "Release $VERSION registered: $LINK"
+          case "$RELEASE_NOW" in true) CHANNEL=stable ;; false) CHANNEL=draft ;; *) echo "::error::release_now must be true or false"; exit 1 ;; esac
+          umask 077
+          AUTH_CFG="$(mktemp)"; trap 'rm -f "$AUTH_CFG"' EXIT
+          printf 'header = "Authorization: Bearer %s"\n' "$MIKOLAB_PUBLISHER_TOKEN" > "$AUTH_CFG"
+          api() { local out="$1" code; shift; code="$(curl -sS --config "$AUTH_CFG" -o "$out" -w '%{http_code}' "$@")" || true; echo "${code:-000}"; }
+          # the same ZIP checks the API does
+          grep -qx 'Setup/PbxExtensionSetup.php' < <(unzip -Z1 "$MODULE_FILE") || { echo "::error::Setup/PbxExtensionSetup.php is not at the ZIP root"; exit 1; }
+          MJ="$(unzip -p "$MODULE_FILE" module.json)"
+          [ "$(jq -r '.moduleUniqueID // empty' <<< "$MJ")" = "$GUID" ] || { echo "::error::module.json moduleUniqueID != $GUID"; exit 1; }
+          [ "$(jq -r '.version // empty' <<< "$MJ")" = "$VERSION" ] || { echo "::error::module.json version != $VERSION"; exit 1; }
+          MINPBXVER="$(jq -r '.min_pbx_version // "1"' <<< "$MJ")"
+          printf '%s' "${CHANGELOG:-}" > changelog-ru.md
+          LOCAL_SHA="$(sha256sum "$MODULE_FILE" | awk '{print $1}')"
+          FORM=(--form "file=@${MODULE_FILE}" --form "version=${VERSION}" --form "min_pbx_version=${MINPBXVER}" --form "channel=${CHANNEL}")
+          if [ -s changelog-ru.md ]; then FORM+=(--form 'changelog_ru=<changelog-ru.md'); fi
+          echo "Uploading $MODULE_FILE: version $VERSION, min_pbx_version $MINPBXVER, channel $CHANNEL, sha256 $LOCAL_SHA"
+          CODE="$(api upload.json "${FORM[@]}" "$PUBLISHER_API/modules/$GUID/releases")"
+          echo "Upload: HTTP $CODE"; cat upload.json 2>/dev/null || true; echo
+          if [ "$CODE" = 409 ] && grep -q version_exists upload.json; then
+            CODE="$(api releases.json "$PUBLISHER_API/modules/$GUID/releases")"
+            [ "$CODE" = 200 ] || { echo "::error::release list: HTTP $CODE"; exit 1; }
+            EXIST="$(jq -c --arg v "$VERSION" '[.releases[] | select(.version == $v)][0] // empty' releases.json)"
+            [ -n "$EXIST" ] && [ "$(jq -r .sha256 <<< "$EXIST")" = "$LOCAL_SHA" ] \
+              || { echo "::error::version $VERSION already exists with a different file; build a higher version"; exit 1; }
+            echo "Version $VERSION is already uploaded with the same sha256: $EXIST"
+          elif [ "$CODE" = 200 ] && [ "$(jq -r '.result // empty' upload.json)" = ok ]; then
+            REMOTE_SHA="$(jq -r '.sha256 // empty' upload.json)"
+            if [ -n "$REMOTE_SHA" ] && [ "$REMOTE_SHA" != "$LOCAL_SHA" ]; then echo "::error::sha256 mismatch"; exit 1; fi
+            if [ "$(jq -r '.pending // false' upload.json)" = true ]; then
+              echo "::notice::Uploaded as a draft: accept the distribution in the MIKO cabinet, then publish it."
+            fi
           else
-            echo "::error::release registration failed: $RESPONSE"
+            echo "::error::release upload failed (HTTP $CODE)"
             exit 1
           fi
