@@ -1,0 +1,203 @@
+# File: .github-workflows/.github/workflows/extension-publish-public.yml
+#
+# Public variant of extension-publish.yml for any developer: the module repository stays under the developer's own
+# GitHub account, and the only secrets are the publisher's keys for the MikoPBX release server. Nothing is uploaded to
+# MIKO storage: on master the ZIP is attached to a GitHub release of the module repository, and that release asset URL is
+# registered on the release server (addNewRelease, LINK). Differences from extension-publish.yml:
+#   - no OWNCLOUD_* / WEBDAV_* / SHARE_* secrets, no files.miko.ru upload;
+#   - no Docker image build/push to ghcr.io/mikopbx (outside developers cannot push there): PHP via setup-php;
+#   - secrets are passed explicitly by the caller (`secrets: inherit` does not cross organisations).
+#
+# Caller (in the module repository), e.g. .github/workflows/publish.yml:
+#
+#   on:
+#     push: { branches: [master, develop] }
+#     workflow_dispatch:
+#   permissions:
+#     contents: write
+#   jobs:
+#     publish:
+#       uses: mikopbx/.github-workflows/.github/workflows/extension-publish-public.yml@master
+#       with:
+#         initial_version: "1.0"
+#       secrets:
+#         MIKO_LIC_REST_VENDOR_ID: ${{ secrets.MIKO_LIC_REST_VENDOR_ID }}
+#         MIKO_LIC_REST_API_KEY:   ${{ secrets.MIKO_LIC_REST_API_KEY }}
+#         MIKO_LIC_HOSTNAME:       ${{ secrets.MIKO_LIC_HOSTNAME }}
+#
+# module.json must contain: moduleUniqueID (= repository name), developer, support_email, min_pbx_version and
+# release_settings { publish_release, changelog_enabled, create_github_release }.
+name: Extension Publish Workflow (public)
+
+on:
+  workflow_call:
+    inputs:
+      initial_version:
+        required: true
+        type: string
+        description: 'Initial version for the module (e.g., "1.0"); the first release becomes initial + 0.1'
+      custom_build_steps:
+        required: false
+        type: string
+        default: ''
+        description: 'Custom build steps to execute during build process (run in the module directory parent)'
+      release_now:
+        required: false
+        type: string
+        default: 'false'
+        description: '"false" — prerelease, promote it in the vendor cabinet; "true" — visible to clients at once'
+    secrets:
+      MIKO_LIC_REST_VENDOR_ID:
+        required: true
+        description: 'Publisher (vendor) ID on the MikoPBX release server'
+      MIKO_LIC_REST_API_KEY:
+        required: true
+        description: 'Publisher API key on the MikoPBX release server'
+      MIKO_LIC_HOSTNAME:
+        required: true
+        description: 'Release server base URL (given by MIKO together with the keys)'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout module repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          path: module
+
+      - name: Checkout workflows repository
+        uses: actions/checkout@v4
+        with:
+          repository: mikopbx/.github-workflows
+          path: .github-workflows
+
+      - name: Validate module configuration
+        id: validate
+        uses: ./.github-workflows/.github/actions/validate
+
+      - name: Check module ID matches the repository name
+        shell: bash
+        working-directory: module
+        run: |
+          id=$(jq -r .moduleUniqueID module.json)
+          if [ "$id" != "${{ github.event.repository.name }}" ]; then
+            echo "::error::moduleUniqueID ($id) must equal the repository name (${{ github.event.repository.name }}): the release server uses it as GUID"
+            exit 1
+          fi
+
+      - name: Manage versions
+        id: version
+        uses: ./.github-workflows/.github/actions/versioning
+        with:
+          initial_version: ${{ inputs.initial_version }}
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ steps.validate.outputs.php_version }}
+          tools: composer
+          coverage: none
+
+      # Same as actions/composer, without the Docker builder image: mikopbx/core is provided by the PBX, not packaged.
+      - name: Install composer dependencies
+        shell: bash
+        working-directory: module
+        run: |
+          set -euo pipefail
+          if [ ! -f composer.json ]; then
+            echo "No composer.json found, skipping dependencies installation"
+            exit 0
+          fi
+          cp composer.json composer.json.original
+          jq 'del(.require["mikopbx/core"])' composer.json.original > composer.json
+          composer install --no-dev --no-plugins --no-scripts --prefer-dist --no-progress --no-interaction --no-autoloader
+          composer dump-autoload --no-dev
+          mv composer.json.original composer.json
+          [ -f vendor/autoload.php ] || { echo "::error::autoload.php was not generated"; exit 1; }
+
+      - name: Execute custom build steps
+        if: inputs.custom_build_steps != ''
+        shell: bash
+        env:
+          CUSTOM_BUILD_STEPS: ${{ inputs.custom_build_steps }}
+        run: |
+          echo "Starting custom build process..."
+          eval "$CUSTOM_BUILD_STEPS"
+          echo "Custom build process completed."
+
+      - name: Sync translations from Core
+        uses: ./.github-workflows/.github/actions/sync-translations
+
+      - name: Create module package
+        id: archive
+        uses: ./.github-workflows/.github/actions/archive
+        with:
+          version: ${{ steps.version.outputs.new_version }}
+
+      - name: Generate changelog
+        id: changelog
+        if: steps.validate.outputs.changelog_enabled == 'true'
+        uses: ./.github-workflows/.github/actions/changelog
+
+      # On master the GitHub release is the download location, so it is created whenever the module is published.
+      - name: Manage GitHub releases
+        if: |
+          steps.validate.outputs.create_github_release == 'true' ||
+          (github.ref == 'refs/heads/master' && steps.validate.outputs.publish_release == 'true')
+        uses: ./.github-workflows/.github/actions/release
+        with:
+          version: ${{ steps.version.outputs.new_version }}
+          version_tag: ${{ steps.version.outputs.new_version_tag }}
+          module_filename: ${{ steps.archive.outputs.filename }}
+          changelog: ${{ steps.changelog.outputs.changelog }}
+
+      - name: Publish module (release asset link)
+        if: github.ref == 'refs/heads/master' && steps.validate.outputs.publish_release == 'true'
+        shell: bash
+        working-directory: module
+        env:
+          MIKO_LIC_REST_VENDOR_ID: ${{ secrets.MIKO_LIC_REST_VENDOR_ID }}
+          MIKO_LIC_REST_API_KEY: ${{ secrets.MIKO_LIC_REST_API_KEY }}
+          MIKO_LIC_HOSTNAME: ${{ secrets.MIKO_LIC_HOSTNAME }}
+          MODULE_FILE: ${{ steps.archive.outputs.filename }}
+          VERSION: ${{ steps.version.outputs.new_version }}
+          VERSION_TAG: ${{ steps.version.outputs.new_version_tag }}
+          CHANGELOG: ${{ steps.changelog.outputs.changelog }}
+          RELEASE_NOW: ${{ inputs.release_now }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for v in MIKO_LIC_REST_VENDOR_ID MIKO_LIC_REST_API_KEY MIKO_LIC_HOSTNAME; do
+            [ -n "${!v:-}" ] || { echo "::error::secret $v is not passed by the caller"; exit 1; }
+          done
+          [ -f "$MODULE_FILE" ] || { echo "::error::$MODULE_FILE not found"; exit 1; }
+          LINK="https://github.com/${GITHUB_REPOSITORY}/releases/download/${VERSION_TAG}/${MODULE_FILE}"
+          # the asset must be publicly downloadable before the release server and the PBXes get the link
+          code=$(curl -s -o /dev/null -w '%{http_code}' -L "$LINK")
+          [ "$code" = 200 ] || { echo "::error::release asset is not downloadable ($code): $LINK — is the repository public?"; exit 1; }
+          MD5=$(md5sum "$MODULE_FILE" | cut -d" " -f1)
+          SIZE=$(stat -c%s "$MODULE_FILE")
+          MINPBXVER=$(jq -r '.min_pbx_version // ""' module.json)
+          CHANGELOG_ENC=$(jq -rn --arg v "${CHANGELOG:-}" '$v|@uri')
+          jq -n --arg guid "${{ github.event.repository.name }}" --arg link "$LINK" --arg version "$VERSION" \
+                --arg md5 "$MD5" --arg size "$SIZE" --arg minver "$MINPBXVER" --arg changelog "$CHANGELOG_ENC" \
+                --arg name "$MODULE_FILE" --arg releasenow "$RELEASE_NOW" \
+            '{GUID:$guid, LINK:$link, VERSION:$version, MD5:$md5, SIZE:$size, MINPBXVER:$minver,
+              CHANGELOG:$changelog, RELEASENOW:$releasenow, ORIGINALPATH:$link, NAME:$name}' > release.json
+          jq 'del(.CHANGELOG)' release.json
+          REQUEST_TIME=$(date +%s)
+          API_HASH=$(echo -n "${REQUEST_TIME}${MIKO_LIC_REST_VENDOR_ID}${MIKO_LIC_REST_API_KEY}" | sha512sum | cut -d" " -f1)
+          RESPONSE=$(curl -sS -k -X POST "$MIKO_LIC_HOSTNAME/restapi/v1/addNewRelease" \
+            -H "API_ID: $MIKO_LIC_REST_VENDOR_ID" -H "API_TIME: $REQUEST_TIME" -H "API_HASH: $API_HASH" \
+            -H "Content-Type: application/json; charset=utf-8" -d @release.json)
+          if grep -q "{status:'ok'}" <<< "$RESPONSE"; then
+            echo "Release $VERSION registered: $LINK"
+          else
+            echo "::error::release registration failed: $RESPONSE"
+            exit 1
+          fi
