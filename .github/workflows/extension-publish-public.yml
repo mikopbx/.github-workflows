@@ -1,7 +1,7 @@
 # File: .github-workflows/.github/workflows/extension-publish-public.yml
 #
 # Public variant of extension-publish.yml for any developer: the module repository stays under the developer's own
-# GitHub account, and the only secrets are the publisher's keys for the MikoPBX release server. Nothing is uploaded to
+# GitHub account, and the only secrets are the publisher's keys for the MikoPBX release server (vendor ID + API key from the vendor cabinet). Nothing is uploaded to
 # MIKO storage: on master the ZIP is attached to a GitHub release of the module repository, and that release asset URL is
 # registered on the release server (addNewRelease, LINK). Differences from extension-publish.yml:
 #   - no OWNCLOUD_* / WEBDAV_* / SHARE_* secrets, no files.miko.ru upload;
@@ -23,7 +23,6 @@
 #       secrets:
 #         MIKO_LIC_REST_VENDOR_ID: ${{ secrets.MIKO_LIC_REST_VENDOR_ID }}
 #         MIKO_LIC_REST_API_KEY:   ${{ secrets.MIKO_LIC_REST_API_KEY }}
-#         MIKO_LIC_HOSTNAME:       ${{ secrets.MIKO_LIC_HOSTNAME }}
 #
 # module.json must contain: moduleUniqueID (= repository name), developer, support_email, min_pbx_version and
 # release_settings { publish_release, changelog_enabled, create_github_release }.
@@ -41,6 +40,11 @@ on:
         type: string
         default: ''
         description: 'Custom build steps to execute during build process (run in the module directory parent)'
+      lic_host:
+        required: false
+        type: string
+        default: 'https://lic.miko.ru'
+        description: 'Release server base URL (not a secret)'
       release_now:
         required: false
         type: string
@@ -53,9 +57,6 @@ on:
       MIKO_LIC_REST_API_KEY:
         required: true
         description: 'Publisher API key on the MikoPBX release server'
-      MIKO_LIC_HOSTNAME:
-        required: true
-        description: 'Release server base URL (given by MIKO together with the keys)'
 
 permissions:
   contents: write
@@ -163,7 +164,7 @@ jobs:
         env:
           MIKO_LIC_REST_VENDOR_ID: ${{ secrets.MIKO_LIC_REST_VENDOR_ID }}
           MIKO_LIC_REST_API_KEY: ${{ secrets.MIKO_LIC_REST_API_KEY }}
-          MIKO_LIC_HOSTNAME: ${{ secrets.MIKO_LIC_HOSTNAME }}
+          MIKO_LIC_HOSTNAME: ${{ inputs.lic_host }}
           MODULE_FILE: ${{ steps.archive.outputs.filename }}
           VERSION: ${{ steps.version.outputs.new_version }}
           VERSION_TAG: ${{ steps.version.outputs.new_version_tag }}
@@ -172,7 +173,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          for v in MIKO_LIC_REST_VENDOR_ID MIKO_LIC_REST_API_KEY MIKO_LIC_HOSTNAME; do
+          for v in MIKO_LIC_REST_VENDOR_ID MIKO_LIC_REST_API_KEY; do
             [ -n "${!v:-}" ] || { echo "::error::secret $v is not passed by the caller"; exit 1; }
           done
           [ -f "$MODULE_FILE" ] || { echo "::error::$MODULE_FILE not found"; exit 1; }

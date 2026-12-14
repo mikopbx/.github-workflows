@@ -298,7 +298,7 @@ This project is licensed under the MIT License - see the LICENSE file for detail
 ## Public variant for any developer: `extension-publish-public.yml`
 
 For modules whose repository stays under the developer's own GitHub account. The only secrets are the publisher's
-keys for the release server (`MIKO_LIC_REST_VENDOR_ID`, `MIKO_LIC_REST_API_KEY`, `MIKO_LIC_HOSTNAME`), passed explicitly.
+keys for the release server (`MIKO_LIC_REST_VENDOR_ID`, `MIKO_LIC_REST_API_KEY`), passed explicitly; the server address is the `lic_host` input (default `https://lic.miko.ru`).
 On `master` the ZIP is attached to a GitHub release of the module repository and that release asset URL is registered
 on the release server — no MIKO storage credentials, no Docker image push. See the header of the workflow for the
 caller example and the required `module.json` fields.
