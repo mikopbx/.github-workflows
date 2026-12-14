@@ -293,3 +293,12 @@ For issues or questions about:
 ## License
 
 This project is licensed under the MIT License - see the LICENSE file for details.
+
+
+## Public variant for any developer: `extension-publish-public.yml`
+
+For modules whose repository stays under the developer's own GitHub account. The only secret is the publisher token
+issued by MIKO (`MIKOLAB_PUBLISHER_TOKEN`), passed explicitly. On `master` the ZIP is uploaded straight to the MikoPBX
+Publisher API (`lic.mikopbx.com/releases/v1/publisher`) as a draft (or stable with `release_now: "true"`) — no MIKO
+storage credentials, no Docker image push. See the header of the workflow for the caller example and the required
+`module.json` fields.
